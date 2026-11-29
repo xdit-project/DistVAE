@@ -951,6 +951,16 @@ class TestStrideTiledDecode(unittest.TestCase):
             ),
             ("AutoencoderKLQwenImage", {}),
             ("AutoencoderKLQwenImage21", {}),
+            # Qwen-Image 2.1 unpatchifies the same way when given a patch size.
+            (
+                "AutoencoderKLQwenImage21",
+                {
+                    "patch_size": 2,
+                    "in_channels": 12,
+                    "out_channels": 12,
+                    "scale_factor_spatial": 32,
+                },
+            ),
             ("AutoencoderKLHunyuanVideo", {}),
             ("AutoencoderKLLTX2Video", {}),
         ):
