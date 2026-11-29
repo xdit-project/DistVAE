@@ -100,4 +100,5 @@ HunyuanVideo invokes the spatial tiling operation once for each temporal chunk, 
 assembly repeat with the chunk count. LTX-2 uses the same spatial loop but normally decodes the full
 temporal extent in one call. Enabling its upstream temporal tiling repeats the spatial operation for
 each temporal chunk. Wan and Qwen-Image instead step through frames inside each spatial tile while
-threading a causal cache.
+threading a causal cache. Qwen-Image 2.1 decodes a single frame, so a tile is one decoder call and
+carries no cache.

@@ -33,6 +33,7 @@ alone.
 | -------------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
 | `AutoencoderKL` and Flux.2 | Whole-tile strips under memory pressure    | A full-width or full-height strip can be faster and lighter than row sharding. Compare every planned window.              |
 | Qwen-Image                 | Whole-tile strips under memory pressure    | Its frame-at-a-time decoder can retain memory outside the spatial tile, so smaller windows do not guarantee a lower peak. |
+| Qwen-Image 2.1             | Whole-tile distribution only               | No row-sharding adapter fits its decoder. On one rank, tiling can be slower than an untiled decode.                       |
 | Wan                        | Row sharding for latency                   | Tiling can reduce peak memory, but row sharding may remain faster.                                                        |
 | LTX-2                      | Row sharding                               | Tiled plans can use more memory than row sharding. Measure peak memory before enabling them.                              |
 | HunyuanVideo               | Tiling when row-sharded memory is too high | Tiling can reduce memory while remaining slower than row sharding.                                                        |
