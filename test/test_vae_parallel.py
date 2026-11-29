@@ -267,7 +267,7 @@ class TestBothHalvesShardTogether(unittest.TestCase):
         if cls.owns_group:
             dist.destroy_process_group()
 
-    def test_every_vae_class_shards_both_halves(self):
+    def test_every_row_sharded_vae_class_shards_both_halves(self):
         for name, config in CONFIGS.items():
             if EXPECTED[name] is None:
                 continue

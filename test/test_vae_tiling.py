@@ -35,6 +35,8 @@ QWEN_IMAGE_21 = dict(
     latents_mean=[0.0] * 4,
     latents_std=[1.0] * 4,
 )
+# Qwen-Image 2.1's convolutions fold the frame axis away: its decoder takes one frame.
+SINGLE_FRAME = ("AutoencoderKLQwenImage21",)
 
 
 def legacy_pair_vae():
@@ -893,8 +895,6 @@ class TestStrideTiledDecode(unittest.TestCase):
     # The grid spans several tiles after halving the window. Two frames exercise cache reuse.
     LATENT_GRID = 16
     FRAMES = 2
-    # Qwen-Image 2.1's convolutions fold the frame axis away: its decoder takes one frame.
-    SINGLE_FRAME = ("AutoencoderKLQwenImage21",)
 
     def _tiled_vae(self, name, **extra):
         """Build a small video VAE and an input spanning several tiles."""
@@ -918,7 +918,7 @@ class TestStrideTiledDecode(unittest.TestCase):
 
         torch.manual_seed(0)
         grid = self.LATENT_GRID
-        frames = 1 if name in self.SINGLE_FRAME else self.FRAMES
+        frames = 1 if name in SINGLE_FRAME else self.FRAMES
         return vae, torch.randn(1, channels, frames, grid, grid)
 
     def _conditioning(self, vae):
