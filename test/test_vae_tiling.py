@@ -25,6 +25,20 @@ def _diffusers_vae(testcase, name, kwargs, *, require_tiling=False):
     return vae
 
 
+# Qwen-Image 2.1's defaults (64 latent channels, five stages) at a size a CPU test can decode.
+QWEN_IMAGE_21 = dict(
+    base_dim=8,
+    decoder_base_dim=8,
+    z_dim=4,
+    dim_mult=[1, 2, 4, 4, 4],
+    num_res_blocks=1,
+    latents_mean=[0.0] * 4,
+    latents_std=[1.0] * 4,
+)
+# Qwen-Image 2.1's convolutions fold the frame axis away: its decoder takes one frame.
+SINGLE_FRAME = ("AutoencoderKLQwenImage21",)
+
+
 def legacy_pair_vae():
     """Stub with shared square sample and latent windows and one overlap factor."""
     return StubVAE(
@@ -439,6 +453,11 @@ class TestEverySupportedVAE(unittest.TestCase):
         ),
         "AutoencoderKLQwenImage": (
             dict(base_dim=8, z_dim=4, dim_mult=[1, 2, 4, 4], num_res_blocks=1),
+            True,
+            4,
+        ),
+        "AutoencoderKLQwenImage21": (
+            QWEN_IMAGE_21,
             True,
             4,
         ),
@@ -867,6 +886,7 @@ class TestStrideTiledDecode(unittest.TestCase):
     FAMILY = (
         "AutoencoderKLWan",
         "AutoencoderKLQwenImage",
+        "AutoencoderKLQwenImage21",
         "AutoencoderKLHunyuanVideo",
         "AutoencoderKLLTX2Video",
     )
@@ -898,7 +918,8 @@ class TestStrideTiledDecode(unittest.TestCase):
 
         torch.manual_seed(0)
         grid = self.LATENT_GRID
-        return vae, torch.randn(1, channels, self.FRAMES, grid, grid)
+        frames = 1 if name in SINGLE_FRAME else self.FRAMES
+        return vae, torch.randn(1, channels, frames, grid, grid)
 
     def _conditioning(self, vae):
         """Return positional conditioning arguments required by tiled_decode."""
@@ -929,6 +950,17 @@ class TestStrideTiledDecode(unittest.TestCase):
                 },
             ),
             ("AutoencoderKLQwenImage", {}),
+            ("AutoencoderKLQwenImage21", {}),
+            # Qwen-Image 2.1 unpatchifies the same way when given a patch size.
+            (
+                "AutoencoderKLQwenImage21",
+                {
+                    "patch_size": 2,
+                    "in_channels": 12,
+                    "out_channels": 12,
+                    "scale_factor_spatial": 32,
+                },
+            ),
             ("AutoencoderKLHunyuanVideo", {}),
             ("AutoencoderKLLTX2Video", {}),
         ):
