@@ -2,7 +2,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
 
@@ -35,6 +35,18 @@ def normalize_patch_dim(patch_dim: int, ndim: int, *, spatial_only: bool = False
     return positive - ndim
 
 
+class BandLayout:
+    """How many units each rank's band holds, as Patchify last cut them.
+
+    Every rank cuts the bands from the same row count by the same rule, so each knows every
+    band's height without asking. A gather reads it to size the other ranks' patches, which spares
+    it a collective of one integer per rank and the host sync of reading those integers back.
+    """
+
+    def __init__(self) -> None:
+        self.units: Optional[Tuple[int, ...]] = None
+
+
 @dataclass(frozen=True)
 class ParallelContext:
     """Immutable distributed settings owned by one adapted VAE."""
@@ -44,6 +56,7 @@ class ParallelContext:
     world_size: int
     patch_dim: int
     global_ranks: Tuple[int, ...] = ()
+    layout: BandLayout = field(default_factory=BandLayout, compare=False, repr=False)
 
     def global_rank(self, group_rank: int) -> int:
         if self.global_ranks:
