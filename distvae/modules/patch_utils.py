@@ -1,4 +1,4 @@
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -49,6 +49,22 @@ def widest_halo(module: nn.Module) -> int:
     return widest
 
 
+def _band_sizes(size: int, parallel_context: ParallelContext) -> Optional[List[int]]:
+    """Every rank's patch size along patch_dim, from the bands Patchify cut, or None if unknown.
+
+    The network scales every band by the same factor between Patchify and here, so a rank whose
+    `size` rows hold `units` units sees every band at `size // units` rows per unit. Where it does
+    not divide, or nothing was cut, the caller asks the other ranks instead.
+    """
+    units = parallel_context.layout.units
+    if units is None or len(units) != parallel_context.world_size:
+        return None
+    own = units[parallel_context.rank]
+    if size % own:
+        return None
+    return [unit * (size // own) for unit in units]
+
+
 def gather_patches(
     patch: torch.Tensor,
     parallel_context: ParallelContext,
@@ -77,15 +93,17 @@ def gather_patches(
     if world_size == 1:
         return [patch], [patch.shape[patch_dim]]
 
-    gathered_sizes = [
-        torch.empty(1, dtype=torch.int64, device=patch.device) for _ in range(world_size)
-    ]
-    dist.all_gather(
-        gathered_sizes,
-        torch.tensor([patch.shape[patch_dim]], dtype=torch.int64, device=patch.device),
-        group=group,
-    )
-    sizes = [int(size.item()) for size in gathered_sizes]
+    sizes = _band_sizes(patch.shape[patch_dim], parallel_context)
+    if sizes is None:
+        gathered_sizes = [
+            torch.empty(1, dtype=torch.int64, device=patch.device) for _ in range(world_size)
+        ]
+        dist.all_gather(
+            gathered_sizes,
+            torch.tensor([patch.shape[patch_dim]], dtype=torch.int64, device=patch.device),
+            group=group,
+        )
+        sizes = [int(size.item()) for size in gathered_sizes]
     widest = max(sizes)
 
     padded = patch
@@ -164,6 +182,9 @@ class Patchify(nn.Module):
                 f"Use at most {fits} rank{'' if fits == 1 else 's'} for this VAE, or tile it "
                 f"instead."
             )
+        self.parallel_context.layout.units = tuple(
+            band + (1 if one < remainder else 0) for one in range(self.group_world_size)
+        )
         rank = self.rank_in_vae_group
         start = (rank * band + min(rank, remainder)) * factor
         length = (band + (1 if rank < remainder else 0)) * factor

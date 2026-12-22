@@ -11,6 +11,7 @@ Run from repo root:
 import argparse
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -20,10 +21,13 @@ import torch.nn as nn
 
 from distvae.models.layers.conv2d import PatchConv2d
 from distvae.models.layers.conv3d import PatchConv3d
+from distvae.modules.adapters.vae.decoder_adapters import _CausalDecoderAdapter
+from distvae.modules.adapters.vae.encoder_adapters import _CausalEncoderAdapter
 from distvae.modules.patch_utils import (
     DePatchify,
     Patchify,
     VAERowSplitError,
+    _band_sizes,
     gather_patches,
     widest_halo,
 )
@@ -153,6 +157,77 @@ def test_splitting_along_width_round_trips_too(master_port, seed=42):
 @pytest.mark.parametrize("world_size", [1, 2, 3])
 def test_the_gather_hands_back_every_rank_its_own_rows(world_size, master_port, seed=42):
     run_distributed(gather_worker, world_size, (0, seed), master_port)
+
+
+def known_bands_worker(rank, world_size, rows, scale_factor, upsample, seed, master_port):
+    init_gloo(rank, world_size, master_port)
+    try:
+        torch.manual_seed(seed)
+        whole = torch.randn(1, 2, rows, 3)
+        context = make_parallel_context()
+        band = Patchify(context, scale_factor=scale_factor)(whole)
+        # A decoder upsamples every band by the same factor before it gathers.
+        band = band.repeat_interleave(upsample, dim=2)
+        calls = []
+        all_gather = dist.all_gather
+
+        def counting_all_gather(*args, **kwargs):
+            calls.append(args[1].shape)
+            return all_gather(*args, **kwargs)
+
+        dist.all_gather = counting_all_gather
+        try:
+            bands, sizes = gather_patches(band, context)
+        finally:
+            dist.all_gather = all_gather
+
+        expected = [part.shape[2] * upsample for part in whole.tensor_split(world_size, dim=2)]
+        assert sizes == expected, f"rank {rank} read sizes {sizes}, expected {expected}"
+        assert torch.equal(torch.cat(bands, dim=2), whole.repeat_interleave(upsample, dim=2))
+        # The rows only: every rank knows the heights from the bands Patchify cut.
+        assert len(calls) == 1, f"rank {rank} gathered {len(calls)} times"
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.gloo
+@pytest.mark.parametrize("world_size", [2, 3])
+def test_the_gather_sizes_bands_patchify_cut_without_asking(world_size, master_port, seed=42):
+    # 7 rows over 2 or 3 ranks: uneven bands, each upsampled 4x before the gather.
+    run_distributed(known_bands_worker, world_size, (7, 1, 4, seed), master_port)
+
+
+@pytest.mark.parametrize(
+    "units, rank, size, expected",
+    [
+        ((3, 2, 2), 0, 12, [12, 8, 8]),
+        ((3, 2, 2), 2, 8, [12, 8, 8]),
+        # Rows that are not a whole number per unit, or no layout cut: ask the other ranks.
+        ((3, 2, 2), 0, 13, None),
+        (None, 0, 12, None),
+        ((3, 2), 0, 12, None),
+    ],
+)
+def test_band_sizes_scale_the_units_patchify_cut(units, rank, size, expected):
+    context = ParallelContext(group=None, rank=rank, world_size=3, patch_dim=-2)
+    context.layout.units = units
+
+    assert _band_sizes(size, context) == expected
+
+
+@pytest.mark.parametrize(
+    "sharded_forward",
+    [_CausalDecoderAdapter._sharded_decode, _CausalEncoderAdapter._sharded_encode],
+)
+def test_a_caller_cut_band_forgets_the_layout_patchify_cut(sharded_forward):
+    context = ParallelContext(group=None, rank=0, world_size=2, patch_dim=-2)
+    context.layout.units = (4, 3)
+    adapter = SimpleNamespace(patchify=Patchify(context), depatchify=lambda band: band)
+    band = torch.randn(1, 2, 4, 3)
+
+    assert sharded_forward(adapter, band, False, lambda band: band) is band
+    # Bands from an earlier forward would size this one's gathers wrongly on some ranks only.
+    assert context.layout.units is None
 
 
 def refusal_worker(rank, world_size, rows, scale_factor, halo, expected, master_port):
