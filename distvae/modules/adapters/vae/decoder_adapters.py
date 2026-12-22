@@ -23,7 +23,10 @@ from distvae.modules.adapters.layers.conv_adapters import (
     WanCausalConv3dAdapter,
 )
 from distvae.modules.adapters.layers.norm_adapters import GroupNormAdapter
-from distvae.modules.adapters.unets.unet_2d_blocks_adapters import UpDecoderBlock2DAdapter
+from distvae.modules.adapters.unets.unet_2d_blocks_adapters import (
+    UNetMidBlock2DAdapter,
+    UpDecoderBlock2DAdapter,
+)
 from distvae.modules.adapters.vae.causal_setup import CausalVAEAdapterSetup
 from distvae.modules.adapters.upsampling_adapters import (
     HunyuanVideo15UpBlockAdapter,
@@ -63,6 +66,11 @@ def _reject_benchmark_options(use_profiler: bool, verbose: bool):
         )
 
 
+# The latent positions (rows times columns) from which DecoderAdapter shards its mid block. On 4
+# and 8 MI355X GPUs sharding was slower at 128x128 (a 1024x1024 image) and faster at 192x192.
+SHARD_MID_BLOCK_FROM = 32768
+
+
 class DecoderAdapter(nn.Module):
     def __init__(
         self, 
@@ -73,6 +81,7 @@ class DecoderAdapter(nn.Module):
         verbose: bool = False,
         conv_block_size = 0,
         patch_dim: int = -2,
+        shard_mid_block_from: int = SHARD_MID_BLOCK_FROM,
     ):
         super().__init__()
         _reject_benchmark_options(use_profiler, verbose)
@@ -88,6 +97,16 @@ class DecoderAdapter(nn.Module):
         self.parallel_context = parallel_context(vae_group, patch_dim, ndim=4)
         options = dict(parallel_context=self.parallel_context)
         self.decoder = decoder
+        # Sharded, each rank computes the mid block for its own rows, attention included.
+        # Otherwise every rank runs all of it and the bands are cut after it, which is quicker
+        # for a latent of fewer than shard_mid_block_from positions: sharding exchanges halos and
+        # reduces GroupNorm statistics, and a small latent's attention does not pay for that.
+        self.shard_mid_block_from = shard_mid_block_from
+        self.mid_block_band = None
+        if UNetMidBlock2DAdapter.supports(decoder.mid_block):
+            self.mid_block_band = UNetMidBlock2DAdapter(
+                decoder.mid_block, conv_block_size=conv_block_size, **options
+            )
         self.decoder.up_blocks = nn.ModuleList([
             UpDecoderBlock2DAdapter(
                 up_block, conv_block_size=conv_block_size, **options
@@ -118,9 +137,17 @@ class DecoderAdapter(nn.Module):
         sample = decoder.conv_in(sample)
         upscale_dtype = next(iter(decoder.up_blocks.parameters())).dtype
 
-        sample = decoder.mid_block(sample, latent_embeds)
+        band = (
+            self.mid_block_band is not None
+            and sample.shape[-2] * sample.shape[-1] >= self.shard_mid_block_from
+        )
+        if band:
+            sample = self.mid_block_band(self.patch(sample), latent_embeds)
+        else:
+            sample = decoder.mid_block(sample, latent_embeds)
         sample = sample.to(upscale_dtype)
-        sample = self.patch(sample)
+        if not band:
+            sample = self.patch(sample)
         for up_block in decoder.up_blocks:
             sample = up_block(sample, latent_embeds)
 

@@ -138,8 +138,7 @@ def test_the_chunked_convolution_path_decodes_the_same(master_port, seed=42):
 
 @pytest.mark.gloo
 def test_latent_rows_that_do_not_divide_by_the_rank_count(master_port, seed=42):
-    # This adapter was never exposed to the pad-and-crop the causal ones used, because
-    # DecoderAdapter splits after its mid block rather than before. Pinned so it stays that way.
+    # Uneven bands must hold all 16 rows from the mid block on, with no padding of the latent.
     run_distributed(worker, 3, (16, 16, 0, False, False, seed), master_port)
 
 

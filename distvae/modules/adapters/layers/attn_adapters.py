@@ -10,6 +10,7 @@ from distvae.modules.adapters.diffusers_blocks import (
     block,
     resolved,
 )
+from distvae.modules.adapters.layers.norm_adapters import GroupNormAdapter
 from distvae.modules.patch_utils import gather_patches
 from distvae.utils import ParallelContext, normalize_patch_dim
 
@@ -125,6 +126,60 @@ class HunyuanVideo15AttentionBandAdapter(_BandAttentionAdapter):
         q, k, v = self._sequences(q, self._gather(torch.cat([m.to_k(y), m.to_v(y)], dim=1)), channels)
         y = band_attention(q, k, v, frames=frames).transpose(1, 2).reshape(x.shape)
         return m.proj_out(y) + x
+
+
+class DiffusersAttentionBandAdapter(_BandAttentionAdapter):
+    """diffusers' `Attention` as VAE mid blocks build it: GroupNorm, one head, a residual
+
+    Takes [B, C, H, W], or [B, C, F, H, W] with `causal_frames`, where a position sees its own
+    frame and the ones before it, as HunyuanVideo's mid block masks it. The GroupNorm's
+    statistics are summed across ranks.
+    """
+
+    def __init__(
+        self,
+        module: nn.Module,
+        parallel_context: ParallelContext = None,
+        causal_frames: bool = False,
+    ) -> None:
+        super().__init__(module, parallel_context=parallel_context)
+        if not self.supports(module):
+            raise ValueError(
+                f"{type(self).__name__} takes a single-head self-attention with a GroupNorm, a "
+                f"residual and diffusers' own processor"
+            )
+        self.group_norm = GroupNormAdapter(module.group_norm, parallel_context=parallel_context)
+        self.causal_frames = causal_frames
+
+    @staticmethod
+    def supports(module: nn.Module) -> bool:
+        """Whether the band computes what `module`'s own processor would"""
+        return (
+            type(getattr(module, "processor", None)).__name__ in ("AttnProcessor", "AttnProcessor2_0")
+            and module.heads == 1
+            and module.scale_qk
+            and module.residual_connection
+            and not module.is_cross_attention
+            and isinstance(module.group_norm, nn.GroupNorm)
+            and module.spatial_norm is None
+            and getattr(module, "norm_q", None) is None
+            and getattr(module, "norm_k", None) is None
+            and module.to_q.out_features == module.to_q.in_features
+        )
+
+    def forward(self, x: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        m = self.module
+        batch, channels = x.shape[:2]
+        sequence = self.group_norm(x).flatten(2).transpose(1, 2)
+        q = m.to_q(sequence).contiguous()
+        kv = torch.cat([m.to_k(sequence), m.to_v(sequence)], dim=-1)
+        kv = self._gather(kv.transpose(1, 2).reshape(batch, 2 * channels, *x.shape[2:]))
+        kv = kv.flatten(2).transpose(1, 2)
+        k, v = kv[..., :channels].contiguous(), kv[..., channels:].contiguous()
+        frames = x.shape[2] if self.causal_frames else 1
+        y = band_attention(q, k, v, frames=frames)
+        y = m.to_out[1](m.to_out[0](y)).transpose(1, 2).reshape(x.shape)
+        return (y + x) / m.rescale_output_factor
 
 
 _BAND_ADAPTERS = (

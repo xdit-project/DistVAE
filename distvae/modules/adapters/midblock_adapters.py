@@ -13,6 +13,7 @@ from distvae.modules.adapters.diffusers_blocks import (
     resolved,
 )
 from distvae.modules.adapters.layers.attn_adapters import (
+    DiffusersAttentionBandAdapter,
     GatheredAttentionAdapter,
     attention_adapter,
 )
@@ -94,15 +95,16 @@ class HunyuanVideo15MidBlockAdapter(_CausalMidBlockAdapter):
 
 
 class HunyuanVideoMidBlockAdapter(nn.Module):
-    """Shards HunyuanVideo's mid block, or gathers around the whole of it when it has attention.
+    """Shards HunyuanVideo's mid block: residual blocks and attentions both stay on the band
 
-    Its attention cannot be wrapped on its own the way every other family's can. The mid block
-    flattens (F, H, W) into a sequence and builds the causal mask itself, both from the height
-    it can see, so an attention handed a patch would also be handed a mask cut for a patch and
-    would quietly attend over the wrong span. Gathering around the entire block avoids
-    reimplementing that forward, and costs little: the mid block runs at the latent resolution,
-    which is the cheapest point in the decoder, and it is the up blocks after it that hold the
-    activations worth splitting.
+    The mid block's own forward flattens (F, H, W) into a sequence and builds the causal mask
+    from the height it sees, so handed a band it would attend over the wrong span. This adapter
+    runs the same layers in the same order without it, each attention masking by frame itself.
+
+    At 720p a decode's temporal chunk holds 72,000 latent positions, and running the whole block
+    on every rank took a third of an 8-rank decode. An attention the band cannot reproduce
+    (another processor, more than one head) leaves the block gathered around whole on every
+    rank, as before.
     """
 
     def __init__(
@@ -118,22 +120,41 @@ class HunyuanVideoMidBlockAdapter(nn.Module):
         assert isinstance(mid_block, supported), (
             f"{adapter} does not support mid block except HunyuanVideoMidBlock3D"
         )
-        if any(attn is not None for attn in mid_block.attentions):
+        self.sharded = all(
+            DiffusersAttentionBandAdapter.supports(attn)
+            for attn in mid_block.attentions
+            if attn is not None
+        )
+        if not self.sharded:
             self.mid_block = GatheredAttentionAdapter(
                 mid_block, parallel_context=parallel_context
             )
-        else:
-            mid_block.resnets = nn.ModuleList([
-                HunyuanVideoResnetBlockAdapter(
-                    resnet,
-                    conv_block_size=conv_block_size,
-                    parallel_context=parallel_context,
-                ) for resnet in mid_block.resnets
-            ])
-            self.mid_block = mid_block
+            return
+        mid_block.resnets = nn.ModuleList([
+            HunyuanVideoResnetBlockAdapter(
+                resnet,
+                conv_block_size=conv_block_size,
+                parallel_context=parallel_context,
+            ) for resnet in mid_block.resnets
+        ])
+        mid_block.attentions = nn.ModuleList([
+            DiffusersAttentionBandAdapter(
+                attn, parallel_context=parallel_context, causal_frames=True
+            ) if attn is not None else None
+            for attn in mid_block.attentions
+        ])
+        self.mid_block = mid_block
 
     def forward(self, hidden_states):
-        return self.mid_block(hidden_states)
+        if not self.sharded:
+            return self.mid_block(hidden_states)
+        mid_block = self.mid_block
+        hidden_states = mid_block.resnets[0](hidden_states)
+        for attn, resnet in zip(mid_block.attentions, mid_block.resnets[1:]):
+            if attn is not None:
+                hidden_states = attn(hidden_states)
+            hidden_states = resnet(hidden_states)
+        return hidden_states
 
 
 class LTX2VideoMidBlockAdapter(nn.Module):
