@@ -231,6 +231,9 @@ class _CausalEncoderAdapter(nn.Module):
         """
         if patchify:
             sample = self.patchify(sample)
+        else:
+            # The caller cut the bands, so the gathers ask the other ranks for their heights.
+            self.patchify.parallel_context.layout.units = None
         return self.depatchify(run(sample))
 
     def forward(

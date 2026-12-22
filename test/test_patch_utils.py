@@ -11,6 +11,7 @@ Run from repo root:
 import argparse
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -20,6 +21,8 @@ import torch.nn as nn
 
 from distvae.models.layers.conv2d import PatchConv2d
 from distvae.models.layers.conv3d import PatchConv3d
+from distvae.modules.adapters.vae.decoder_adapters import _CausalDecoderAdapter
+from distvae.modules.adapters.vae.encoder_adapters import _CausalEncoderAdapter
 from distvae.modules.patch_utils import (
     DePatchify,
     Patchify,
@@ -210,6 +213,21 @@ def test_band_sizes_scale_the_units_patchify_cut(units, rank, size, expected):
     context.layout.units = units
 
     assert _band_sizes(size, context) == expected
+
+
+@pytest.mark.parametrize(
+    "sharded_forward",
+    [_CausalDecoderAdapter._sharded_decode, _CausalEncoderAdapter._sharded_encode],
+)
+def test_a_caller_cut_band_forgets_the_layout_patchify_cut(sharded_forward):
+    context = ParallelContext(group=None, rank=0, world_size=2, patch_dim=-2)
+    context.layout.units = (4, 3)
+    adapter = SimpleNamespace(patchify=Patchify(context), depatchify=lambda band: band)
+    band = torch.randn(1, 2, 4, 3)
+
+    assert sharded_forward(adapter, band, False, lambda band: band) is band
+    # Bands from an earlier forward would size this one's gathers wrongly on some ranks only.
+    assert context.layout.units is None
 
 
 def refusal_worker(rank, world_size, rows, scale_factor, halo, expected, master_port):
