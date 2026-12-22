@@ -20,7 +20,7 @@ from distvae.modules.adapters.downsampling_adapters import (
     WanResampleDownAdapter,
     WanResidualDownBlockAdapter,
 )
-from distvae.modules.adapters.layers.attn_adapters import GatheredAttentionAdapter
+from distvae.modules.adapters.layers.attn_adapters import attention_adapter
 from distvae.modules.adapters.layers.conv_adapters import (
     Conv2dAdapter,
     HunyuanVideo15CausalConv3dAdapter,
@@ -140,15 +140,12 @@ class EncoderAdapter(nn.Module):
 
 
 def _gathered(attention: nn.Module, **options) -> nn.Module:
-    """Adapt an attention block, which needs the whole image rather than a patch of it
+    """Adapt an attention block, which needs every position's keys rather than a patch of them
 
     Written as a function so it can sit in a down block table beside the adapters that shard a
-    convolution, none of whose sizing options a gather has any use for.
+    convolution, none of whose sizing options attention has any use for.
     """
-    return GatheredAttentionAdapter(
-        attention,
-        parallel_context=options["parallel_context"],
-    )
+    return attention_adapter(attention, parallel_context=options["parallel_context"])
 
 
 class _CausalEncoderAdapter(nn.Module):

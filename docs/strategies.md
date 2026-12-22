@@ -45,7 +45,8 @@ uses synthetic weights, so it cannot measure trained-model quality or end-to-end
 ## Communication
 
 Row sharding communicates inside adapted layers. Convolutions exchange neighboring rows, distributed
-group normalization reduces statistics, and uneven outputs require metadata and output gathers. The
+group normalization reduces statistics, attention gathers every rank's keys and values, and uneven
+outputs require metadata and output gathers. The
 number of distributed API calls therefore follows the decoder architecture.
 
 Whole-tile distribution communicates around independent decoder calls. Ranks exchange tile-edge data

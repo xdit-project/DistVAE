@@ -1,12 +1,20 @@
+import copy
 from typing import Optional
+
 import torch
 import torch.nn as nn
 
 from distvae.modules.adapters.downsampling_adapters import Downsample2DAdapter
+from distvae.modules.adapters.layers.attn_adapters import DiffusersAttentionBandAdapter
 from distvae.modules.adapters.resnet_adapters import ResnetBlock2DAdapter
 from distvae.modules.adapters.upsampling_adapters import Upsample2DAdapter
 
-from diffusers.models.unets.unet_2d_blocks import DownEncoderBlock2D, UpDecoderBlock2D
+from diffusers.models.resnet import ResnetBlock2D
+from diffusers.models.unets.unet_2d_blocks import (
+    DownEncoderBlock2D,
+    UNetMidBlock2D,
+    UpDecoderBlock2D,
+)
 from distvae.utils import ParallelContext
 
 
@@ -80,3 +88,72 @@ class DownEncoderBlock2DAdapter(nn.Module):
 
     def forward(self, hidden_states: torch.FloatTensor, *args, **kwargs):
         return self.down_block(hidden_states, *args, **kwargs)
+
+def _shared_copy(module: nn.Module) -> nn.Module:
+    """`module` and its submodules copied, sharing their parameters and buffers with the original"""
+    clone = copy.copy(module)
+    clone._parameters = dict(module._parameters)
+    clone._buffers = dict(module._buffers)
+    clone._modules = {
+        name: None if child is None else _shared_copy(child)
+        for name, child in module._modules.items()
+    }
+    return clone
+
+
+class UNetMidBlock2DAdapter(nn.Module):
+    """Shards a 2D VAE mid block: residual blocks and attentions both stay on the band
+
+    Built on a copy that shares the original's parameters, which leaves the original as it was
+    to run whole on latents too small for sharding to pay.
+    """
+
+    def __init__(
+        self,
+        mid_block: UNetMidBlock2D,
+        *,
+        conv_block_size = 0,
+        parallel_context: ParallelContext = None,
+    ):
+        super().__init__()
+        assert self.supports(mid_block), (
+            "UNetMidBlock2DAdapter needs GroupNorm residual blocks without a timestep embedding "
+            "and attentions DiffusersAttentionBandAdapter supports"
+        )
+        mid_block = _shared_copy(mid_block)
+        self.mid_block = mid_block
+        mid_block.resnets = nn.ModuleList([
+            ResnetBlock2DAdapter(
+                resnet,
+                conv_block_size=conv_block_size,
+                parallel_context=parallel_context,
+            ) for resnet in mid_block.resnets
+        ])
+        mid_block.attentions = nn.ModuleList([
+            DiffusersAttentionBandAdapter(attn, parallel_context=parallel_context)
+            if attn is not None else None
+            for attn in mid_block.attentions
+        ])
+
+    @staticmethod
+    def supports(mid_block: nn.Module) -> bool:
+        return (
+            isinstance(mid_block, UNetMidBlock2D)
+            and all(
+                isinstance(resnet, ResnetBlock2D)
+                and resnet.time_emb_proj is None
+                and not resnet.up
+                and not resnet.down
+                and isinstance(resnet.norm1, nn.GroupNorm)
+                and isinstance(resnet.norm2, nn.GroupNorm)
+                for resnet in mid_block.resnets
+            )
+            and all(
+                DiffusersAttentionBandAdapter.supports(attn)
+                for attn in mid_block.attentions
+                if attn is not None
+            )
+        )
+
+    def forward(self, hidden_states: torch.FloatTensor, temb: Optional[torch.FloatTensor] = None):
+        return self.mid_block(hidden_states, temb)
