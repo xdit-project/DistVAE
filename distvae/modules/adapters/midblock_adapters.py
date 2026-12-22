@@ -12,7 +12,10 @@ from distvae.modules.adapters.diffusers_blocks import (
     require,
     resolved,
 )
-from distvae.modules.adapters.layers.attn_adapters import GatheredAttentionAdapter
+from distvae.modules.adapters.layers.attn_adapters import (
+    GatheredAttentionAdapter,
+    attention_adapter,
+)
 from distvae.utils import ParallelContext, cache_cursor
 from distvae.modules.adapters.resnet_adapters import (
     HunyuanVideo15ResnetBlockAdapter,
@@ -30,7 +33,7 @@ LTX2VideoMidBlock3d = block(LTX2_VIDEO, "LTX2VideoMidBlock3d")
 
 
 class _CausalMidBlockAdapter(nn.Module):
-    """Shards a mid block: its residual blocks stay local, its attentions have to gather"""
+    """Shards a mid block: its residual blocks stay local, its attentions gather keys and values"""
 
     _supported: Tuple[type, ...] = ()
     _requires: str = ""
@@ -58,7 +61,7 @@ class _CausalMidBlockAdapter(nn.Module):
             ) for resnet in mid_block.resnets
         ])
         self.mid_block.attentions = nn.ModuleList([
-            GatheredAttentionAdapter(attn, parallel_context=parallel_context)
+            attention_adapter(attn, parallel_context=parallel_context)
             if attn is not None else attn
             for attn in mid_block.attentions
         ])
